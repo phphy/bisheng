@@ -8,6 +8,7 @@ from queue import Queue
 from typing import Any
 
 from fastapi import Request, WebSocket, WebSocketDisconnect, status
+from starlette.websockets import WebSocketState
 from loguru import logger
 
 from bisheng.api.services.assistant import AssistantService
@@ -128,34 +129,62 @@ class ChatManager:
             self.active_connections.pop(get_cache_key(client_id, chat_id), None)
 
     async def send_message(self, client_id: str, chat_id: str, message: str):
-        websocket = self.active_connections[get_cache_key(client_id, chat_id)]
-        await websocket.send_text(message)
+        key = get_cache_key(client_id, chat_id)
+        websocket = self.active_connections.get(key)
+        if websocket is None or websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await websocket.send_text(message)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_text for key={key}")
+                return
+            raise
 
     async def send_json(self, client_id: str, chat_id: str, message: ChatMessage, add=True):
         message.flow_id = client_id
         message.chat_id = chat_id
-        websocket = self.active_connections[get_cache_key(client_id, chat_id)]
-        # Add message thread
+        key = get_cache_key(client_id, chat_id)
+        websocket = self.active_connections.get(key)
+        if websocket is None or websocket.application_state != WebSocketState.CONNECTED:
+            return
         if add:
             self.chat_history.add_message(client_id, chat_id, message)
-        await websocket.send_json(message.dict())
+        try:
+            await websocket.send_json(message.dict())
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_json for key={key}")
+                return
+            raise
 
     async def close_connection(
         self, flow_id: str, chat_id: str, code: int, reason: str, key_list: list[str] | None = None
     ):
         """close and clean ws"""
-        if websocket := self.active_connections.get(get_cache_key(flow_id, chat_id)):
-            try:
+        key = get_cache_key(flow_id, chat_id)
+        websocket = self.active_connections.get(key)
+        try:
+            if (
+                websocket is not None
+                and websocket.client_state == WebSocketState.CONNECTED
+                and websocket.application_state == WebSocketState.CONNECTED
+            ):
                 await websocket.close(code=code, reason=reason)
-                self.disconnect(flow_id, chat_id)
-                if key_list:
-                    for key in key_list:
-                        self.disconnect(flow_id, chat_id, key)
-            except RuntimeError as exc:
-                # This is to catch the following error:
-                #  Unexpected ASGI message 'websocket.close', after sending 'websocket.close'
-                if "after sending" in str(exc):
-                    logger.error(exc)
+        except RuntimeError as exc:
+            # This is to catch the following error:
+            # Unexpected ASGI message 'websocket.close', after sending 'websocket.close'
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, skip close_connection for key={key}")
+                if websocket is not None:
+                    websocket.application_state = WebSocketState.DISCONNECTED
+            else:
+                raise
+        finally:
+            self.disconnect(flow_id, chat_id)
+            if key_list:
+                for k in key_list:
+                    self.disconnect(flow_id, chat_id, k)
 
     async def ping(self, client_id: str, chat_id: str):
         ping_pong = ChatMessage(
@@ -185,16 +214,31 @@ class ChatManager:
         self.active_clients.pop(client_key, None)
 
     async def close_client(self, client_key: str, code: int, reason: str):
-        if chat_client := self.active_clients.get(client_key):
-            try:
-                self.clear_client(client_key)
-                await chat_client.close()
+        chat_client = self.active_clients.get(client_key)
+        if not chat_client:
+            return
+        # 先摘除映射，避免并发路径重复进入关闭流程
+        self.clear_client(client_key)
+        try:
+            await chat_client.close()
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed during client.close for key={client_key}")
+            else:
+                raise
+        # 统一在这里做最终关闭，且只做一次
+        try:
+            if (
+                chat_client.websocket.client_state == WebSocketState.CONNECTED
+                and chat_client.websocket.application_state == WebSocketState.CONNECTED
+            ):
                 await chat_client.websocket.close(code=code, reason=reason)
-            except RuntimeError as exc:
-                # This is to catch the following error:
-                #  Unexpected ASGI message 'websocket.close', after sending 'websocket.close'
-                if "after sending" in str(exc):
-                    logger.error(exc)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, skip close_client for key={client_key}")
+                chat_client.websocket.application_state = WebSocketState.DISCONNECTED
+            else:
+                raise
 
     async def _has_use_action(
         self,

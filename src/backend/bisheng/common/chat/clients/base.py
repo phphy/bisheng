@@ -1,4 +1,6 @@
 import json
+import asyncio
+from starlette.websockets import WebSocketState
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 
@@ -47,18 +49,84 @@ class BaseClient(ABC):
         # Asynchronous Task List
         self.task_ids = []
         # wsMessage Queues, Used to store thewebsocketMessages sent by the client
+        
+        # self.websocket = websocket
+        try:
+            self._ws_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._ws_loop = None
 
     async def close(self):
         pass
 
+    # async def send_message(self, message: str):
+    #     await self.websocket.send_text(message)
+
+    # async def send_json(self, message: ChatMessage | dict):
+    #     if isinstance(message, dict):
+    #         await self.websocket.send_json(message)
+    #         return
+    #     await self.websocket.send_json(message.model_dump())
+    async def _run_on_ws_loop(self, coro_func, *args, **kwargs):
+        """在 WebSocket 所属的 ASGI 事件循环中执行协程。"""
+        if (
+            self._ws_loop is not None
+            and not self._ws_loop.is_closed()
+            and self._ws_loop.is_running()
+            and asyncio.get_running_loop() is not self._ws_loop
+        ):
+            future = asyncio.run_coroutine_threadsafe(
+                coro_func(*args, **kwargs),
+                self._ws_loop,
+            )
+            return await asyncio.wrap_future(future)
+        return await coro_func(*args, **kwargs)
+
+    async def _raw_send_text(self, message: str):
+        if self.websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await self.websocket.send_text(message)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_text for client_key={self.client_key}")
+                return
+            raise
+
+    async def _raw_send_json(self, data):
+        if self.websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await self.websocket.send_json(data)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_json for client_key={self.client_key}")
+                return
+            raise
+
     async def send_message(self, message: str):
-        await self.websocket.send_text(message)
+        await self._run_on_ws_loop(self._raw_send_text, message)
 
     async def send_json(self, message: ChatMessage | dict):
-        if isinstance(message, dict):
-            await self.websocket.send_json(message)
-            return
-        await self.websocket.send_json(message.model_dump())
+        data = message if isinstance(message, dict) else message.model_dump()
+        await self._run_on_ws_loop(self._raw_send_json, data)
+
+    async def _safe_error_close_message(self, error):
+        """安全发送 BaseErrorCode 的 websocket 错误帧。"""
+        async def _do():
+            if self.websocket.application_state != WebSocketState.CONNECTED:
+                return
+            try:
+                await error.websocket_close_message(websocket=self.websocket, close_ws=False)
+            except RuntimeError as exc:
+                if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                    logger.debug(
+                        f"ws already closed, drop error frame for client_key={self.client_key}"
+                    )
+                    return
+                raise
+
+        await self._run_on_ws_loop(_do)
 
     async def handle_message(self, message: dict[any, any]):
         """Handling messages from clients, Submit to Thread Pool for Execution"""

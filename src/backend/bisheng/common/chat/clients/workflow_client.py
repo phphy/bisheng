@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext
 
 from fastapi import HTTPException, Request, WebSocket
+from starlette.websockets import WebSocketState
 from loguru import logger
 
 from bisheng.api.services.audit_log import AuditLogService
@@ -96,7 +97,8 @@ class WorkflowClient(BaseClient):
             await self._report_request_error(WorkFlowTaskOtherError())
 
     async def _report_request_error(self, error: BaseErrorCode):
-        await error.websocket_close_message(websocket=self.websocket, close_ws=False)
+        # await error.websocket_close_message(websocket=self.websocket, close_ws=False)
+        await self._safe_error_close_message(error)
         await self.send_response("processing", "close", "")
 
     def _new_workflow_callback(self, unique_id: str):
@@ -345,7 +347,8 @@ class WorkflowClient(BaseClient):
             await self.workflow.async_set_workflow_stop()
             # The worker consumes the stop marker before terminal-state cleanup.
             self.workflow = None
-        await WorkflowOfflineError().websocket_close_message(websocket=self.websocket, close_ws=False)
+        # await WorkflowOfflineError().websocket_close_message(websocket=self.websocket, close_ws=False)
+        await self._safe_error_close_message(WorkflowOfflineError())
         await self.send_response("processing", "close", "")
         return False
 

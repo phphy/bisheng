@@ -8,6 +8,7 @@ from queue import Queue
 from types import MappingProxyType
 
 from fastapi import Request, WebSocket
+from starlette.websockets import WebSocketState
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from loguru import logger
 
@@ -104,10 +105,37 @@ class ChatClient:
         pass
 
     async def send_message(self, message: str):
-        await self.websocket.send_text(message)
+        if self.websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await self.websocket.send_text(message)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_text for client_key={self.client_key}")
+                return
+            raise
 
     async def send_json(self, message: ChatMessage):
-        await self.websocket.send_json(message.dict())
+        if self.websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await self.websocket.send_json(message.dict())
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop send_json for client_key={self.client_key}")
+                return
+            raise
+
+    async def _safe_error_close_message(self, error):
+        if self.websocket.application_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await error.websocket_close_message(websocket=self.websocket, close_ws=False)
+        except RuntimeError as exc:
+            if "after sending" in str(exc) or "once a close message has been sent" in str(exc):
+                logger.debug(f"ws already closed, drop error frame for client_key={self.client_key}")
+                return
+            raise
 
     async def handle_message(self, message: dict[any, any], *, execution_context: ChatMessageExecution | None = None):
         logger.info(f"client_id={self.client_key} handle_message start, message: {message}")
@@ -586,9 +614,10 @@ class ChatClient:
                     await self.save_stopped_response()
                 except Exception as exc:
                     logger.exception("Failed to save stopped assistant response")
-                    await AssistantOtherError(exception=exc).websocket_close_message(
-                        websocket=self.websocket, close_ws=False
-                    )
+                    # await AssistantOtherError(exception=exc).websocket_close_message(
+                    #     websocket=self.websocket, close_ws=False
+                    # )
+                    await self._safe_error_close_message(AssistantOtherError(exception=exc))
             raise
         except BaseErrorCode as e:
             logger.exception("handle gpts message error: ")
@@ -599,14 +628,16 @@ class ChatClient:
             if question_saved:
                 await self.notify_answer_persisted(None, interrupted=False)
             await self.send_response("system", "start", "")
-            await e.websocket_close_message(websocket=self.websocket, close_ws=False)
+            # await e.websocket_close_message(websocket=self.websocket, close_ws=False)
+            await self._safe_error_close_message(e)
         except Exception as e:
             e = AssistantOtherError(exception=e)
             logger.exception("handle gpts message error: ")
             if question_saved:
                 await self.notify_answer_persisted(None, interrupted=False)
             await self.send_response("system", "start", "")
-            await e.websocket_close_message(websocket=self.websocket, close_ws=False)
+            # await e.websocket_close_message(websocket=self.websocket, close_ws=False)
+            await self._safe_error_close_message(e)
         finally:
             self.finalizing_tasks.add(asyncio.current_task())
             await self.send_response("processing", "close", "")
