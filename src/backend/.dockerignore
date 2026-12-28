@@ -1,0 +1,23 @@
+# Python 虚拟环境（宿主机测试用，不能进镜像）
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+
+# 测试/工具缓存
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# IDE / 系统文件
+.git
+.gitignore
+.idea
+.vscode
+*.swp
+*.swo
+.DS_Store

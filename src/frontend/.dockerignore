@@ -1,0 +1,12 @@
+node_modules
+*/node_modules
+packages/*/node_modules
+.pnpm-store
+dist
+build
+.npm
+.cache
+.vite
+.git
+.idea
+.vscode
